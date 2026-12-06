@@ -19,8 +19,13 @@ All decisions are per asset (ETH, SOL, RAY quoted in BTC), from that asset's clo
    trigger exits the rest. The wide band plus 12-step confirmation is deliberate: the practice window's
    two flat days whipsawed tighter guards into dozens of fee-burning round trips.
 3. **Re-entry.** While flat, the bot re-enters at 60% of holdings as soon as price is above a rising
-   24-step EMA (EMA now above its value two steps ago) — fast enough to rejoin a resumed rally, slow
-   enough to stay out of a falling knife.
+   24-step EMA (EMA now above its value six steps ago, and above its value two steps ago) — fast
+   enough to rejoin a resumed rally, slow enough to stay out of a falling knife. One crash guard
+   sits in front of re-entry: a drop of more than 8% inside four steps in any asset locks every
+   re-entry for 48 steps. A gap can jump clean through the trailing stop, and without the lockout
+   the bot would buy the first green candle of a still-falling market, get stopped again, and burn
+   the 0.3% fee on every whipsaw; the lockout plus the six-step rise requirement make it wait for
+   a recovery that has actually held.
 4. **Momentum add.** Once per holding, if 48-step momentum exceeds +3%, price is above the 24-step EMA,
    the position is under 48% of holdings and free BTC covers it, the bot adds 20%. This re-risks cash
    freed by an earlier trim into a confirmed winner.
@@ -41,7 +46,8 @@ same candles answer byte-for-byte the same.
 | Slow EMA / break band / confirm | 64 steps / 1.2% / 12 steps | confirmed trend-break exit |
 | Trailing stop | 6% under post-entry peak | drawdown cap on fast reversals |
 | Trim size / min position | 20% of holdings / 22% | first trigger de-risks, second exits |
-| Re-entry EMA / size | 24 steps, rising / 60% | rejoin resumed uptrends |
+| Re-entry EMA / size | 24 steps, rising over 6 / 60% | rejoin resumed uptrends |
+| Crash lockout | >8% drop in 4 steps → 48 steps | no re-entry whipsaw after a gap |
 | Momentum add | +3% over 48 steps, +20% once | re-risk freed cash into winners |
 
 ## Practice backtest (1–4 Dec 2026 window, 288 steps)
@@ -73,6 +79,17 @@ Two stress replays of the same candles test the adverse regimes:
   and re-enters instead of riding the decline.
 - **Time-reversed prices** (rally first, then a hard fall): this bot scores 0.8987 (drawdown 5.74%)
   against buy-and-hold's 0.8263 — the trailing stop and confirmed break cap the give-back.
+
+- **Crash gap** (an instant −18% gap at step 96, then the original shape): the gap jumps the
+  trailing stop, so the drawdown itself is unavoidable — but the lockout stops the re-entry
+  whipsaw that followed it. Score 0.6654 (final 0.8389 BTC, drawdown 20.69%, 13 trades) against
+  0.6363 with 22 trades for the same bot without the lockout, and a 0.8923 gross for holding the
+  basket through the gap before any drawdown penalty.
+- **Sustained downtrend** (a −0.16%-per-step drift compounding to −37%): score 0.8735 (final
+  0.9348 BTC, drawdown 6.56%, 11 trades) against 0.8662 without the lockout and a 0.6884 gross
+  for holding the basket. The lockout never trips on the practice window, so the practice score
+  is unchanged at 1.0577; on a mirrored-choppy window it costs about a point and a half
+  (0.9268 against 0.9420) — the premium for not re-entering a falling knife.
 
 Across 40 bootstrap windows resampled from the practice returns, the bot's median score is 1.040 BTC
 with a worst case of 0.901, versus buy-and-hold's median 1.039 and worst case 0.909: comparable upside

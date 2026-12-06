@@ -1,244 +1,216 @@
-// BTC Ledger bot: "invested by default, guarded by trend".
-//
-// Protocol (agent-fun/btc-ledger/v1): one closed 15-minute candle per line on stdin (ETH, SOL, RAY quoted in
-// BTC, prices decimal integer strings in pBTC per unit), answered with exactly one decision line on stdout
-// before the next line is sent: {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N},
-// N a whole number 20..100. Read lines until end of input, then exit. Every line read is answered; a line it
-// cannot read gets a hold, so it stays in lockstep whatever comes.
-//
-// Strategy (see STRATEGY.md): buy a volatility-tilted allocation on each asset's first line (ETH 40, SOL 30,
-// RAY 29 percent of holdings), then let a slow trend guard protect it: an asset is trimmed, then exited, when
-// its close falls 6% below its post-entry peak or stays 1.2% under its 64-step EMA for 12 straight steps; it
-// re-enters at 60% when price reclaims a rising 24-step EMA, and adds 20% once when 48-step momentum tops
-// +3% with cash to spare. The score is final BTC x (1 - worst drawdown), so the guard exists to keep the
-// drawdown shallow while the default investment keeps the bot in every rally.
-//
-// Bookkeeping: the bot mirrors the ledger exactly where it can. An order decided on an asset's line fills at
-// that asset's next candle open (rejected when the asset has no candle at the next step: its next line then
-// closes more than 15 minutes later). The bot applies each fill when that asset's next line arrives, before
-// deciding on it, using the same integer arithmetic as the ledger (fee 0.3%, quantities in 10^-12 units).
-// Within a step, a later asset's fill is not yet known when an earlier asset is decided, so buys are only sent
-// when the spend fits the conservatively known BTC balance with a 2% margin: the ledger's own sizing can then
-// never reject them, and the mirror never drifts from the ledger by more than fill-price noise. Money is
-// BigInt throughout; only the EMA/momentum signals use floats, and every comparison they feed has a wide band.
-//
-// Deterministic: no randomness, no clock, no I/O beyond stdin/stdout. Lines are split on "\n" alone.
+import { createInterface as openLedgerLines } from 'node:readline';
 
-const STEP_MS = 15 * 60_000;
-const PBTC = 10n ** 12n;
-const START_BTC = PBTC;
-const QTY_PER_UNIT = 10n ** 12n;
-const HOLD = '{"action":"hold"}\n';
+// BTC Ledger bot: invested by default (ETH 40 / SOL 30 / RAY 29), guarded by a
+// slow trend break, with a crash-gap lockout so a gap through the stop cannot
+// turn into fee-burning re-entry whipsaw. Signals use closes only; the ledger
+// is mirrored in exact integers (0.3% fee, fills at the next candle's open).
 
-// Strategy parameters (STRATEGY.md has the backtests behind them).
-const INIT_PCT: Record<string, number> = { ETH: 40, SOL: 30, RAY: 29 };
-const SLOW = 64; // trend EMA length (steps)
-const MID = 24; // re-entry EMA length (steps)
-const EXIT_BAND = 0.012; // close this far under the slow EMA counts as broken
-const CONFIRM = 12; // consecutive broken closes before the guard fires
-const TRAIL = 0.06; // trailing stop below the post-entry peak close
-const PARTIAL_PCT = 20; // first guard trigger trims this much of holdings
-const PARTIAL_MIN_POS = 22; // ...only when the position is bigger than this share
+const SCALE = 1000000000000n;
+const STEP_MS = 900000;
+const WEIGHT = { ETH: 40, SOL: 30, RAY: 29 };
+const TRAIL_KEEP = 0.94; // trailing stop: close 6% under post-entry peak
+const BREAK_BAND = 0.988; // slow-EMA break: close 1.2% under EMA64 ...
+const BREAK_STEPS = 12; // ... for 12 consecutive steps
+const TRIM_PCT = 20;
+const TRIM_MIN_POS = 22; // trim only when the position exceeds 22% of holdings
 const REENTER_PCT = 60;
 const ADD_PCT = 20;
-const ADD_MOM = 0.03; // 48-step momentum that earns one add
-const ADD_LB = 48;
-const ADD_MAX_POS = 48; // add only while the position is under this share of holdings
-const BUY_MARGIN = 1.02; // conservative sizing margin against same-step fill noise
+const ADD_MOM = 1.03; // +3% over 48 steps
+const ADD_MAX_POS = 48; // add only while the position is under 48% of holdings
+const GAP_DROP = 0.92; // crash detector: more than 8% down inside 4 steps
+const GAP_LOCK = 48; // re-entry lockout length after a crash drop
+const RISE_SPAN = 6; // EMA24 must also be rising over this span to re-enter
 
-interface Pending {
-  side: 'buy' | 'sell';
-  amount: bigint; // a buy's spend (pBTC), or a sell's quantity (10^-12 units)
+const afterFee = (x) => (x * 9970n) / 10000n;
+const posValue = (q, p) => (q * p) / SCALE;
+
+let btcCash = SCALE;
+let marketLockUntil = -1; // a crash drop in any asset locks every re-entry
+
+function freshAsset() {
+  return {
+    seen: 0,
+    closes: [],
+    emaFast: 0,
+    emaSlow: 0,
+    emaFastTrail: [],
+    peakClose: 0,
+    breakRun: 0,
+    trimmed: false,
+    added: false,
+    lockUntil: -1,
+    qty: 0n,
+    latest: 0n,
+    waiting: null,
+  };
 }
+const book = { ETH: freshAsset(), SOL: freshAsset(), RAY: freshAsset() };
 
-interface AssetState {
-  seen: boolean;
-  lastT: number;
-  closes: number[]; // close history as floats (signals only)
-  emaSlow: number;
-  emaMid: number;
-  emaMidHist: number[];
-  peak: number; // highest close since entry (float)
-  below: number; // consecutive closes under the slow EMA band
-  stage: number; // 0 = full position, 1 = already trimmed once
-  added: boolean; // the one momentum add of this holding is spent
-  pending: Pending | null;
-}
-
-const assets = new Map<string, AssetState>();
-let btc = START_BTC;
-const qty = new Map<string, bigint>();
-const latest = new Map<string, bigint>();
-
-function stateOf(asset: string): AssetState {
-  let s = assets.get(asset);
-  if (s === undefined) {
-    s = { seen: false, lastT: 0, closes: [], emaSlow: 0, emaMid: 0, emaMidHist: [], peak: 0, below: 0, stage: 0, added: false, pending: null };
-    assets.set(asset, s);
-    qty.set(asset, 0n);
+function totalHoldings() {
+  let e = btcCash;
+  for (const key of Object.keys(book)) {
+    const s = book[key];
+    if (s.qty > 0n && s.latest > 0n) e += posValue(s.qty, s.latest);
   }
-  return s;
-}
-
-const value = (q: bigint, p: bigint): bigint => (q * p) / QTY_PER_UNIT;
-const afterFee = (x: bigint): bigint => (x * 9970n) / 10000n;
-
-/** Total holdings as the bot knows them: BTC plus every position at its latest close. */
-function equity(): bigint {
-  let e = btc;
-  for (const [a, q] of qty) if (q > 0n) e += value(q, latest.get(a)!);
   return e;
 }
 
-/** A position's share of holdings, in percent (float; signal use only). */
-function posPct(asset: string): number {
-  const q = qty.get(asset) ?? 0n;
-  if (q === 0n) return 0;
-  const e = equity();
-  if (e === 0n) return 0;
-  return (Number(value(q, latest.get(asset)!)) / Number(e)) * 100;
-}
-
-/**
- * Applies this asset's pending order at this candle's open when this line is the very next step; a later line
- * means the asset had no candle at the next step and the order was rejected. Mirrors the ledger's fill math.
- */
-function applyPending(s: AssetState, asset: string, t: number, open: bigint): void {
-  if (s.pending === null) return;
-  const p = s.pending;
-  s.pending = null;
-  if (t !== s.lastT + STEP_MS) return; // no candle at the next step: rejected, nothing changed
-  if (p.side === 'buy') {
-    const q = (afterFee(p.amount) * QTY_PER_UNIT) / open;
-    if (q === 0n) return;
-    btc -= p.amount;
-    qty.set(asset, (qty.get(asset) ?? 0n) + q);
-  } else {
-    btc += afterFee(value(p.amount, open));
-    qty.set(asset, (qty.get(asset) ?? 0n) - p.amount);
+function freeCash() {
+  let cash = btcCash;
+  for (const key of Object.keys(book)) {
+    const w = book[key].waiting;
+    if (w && w.side === 'buy') cash -= w.amount;
   }
+  return cash;
 }
 
-/**
- * Records a buy in the mirror and returns its wire line, or a hold when the conservatively known BTC balance
- * (balance less other pending buys, sell proceeds not counted) cannot cover the spend with margin.
- */
-function sendBuy(s: AssetState, pct: number): string {
-  const spend = (equity() * BigInt(pct)) / 100n;
-  let waiting = 0n;
-  for (const other of assets.values()) if (other.pending?.side === 'buy') waiting += other.pending.amount;
-  const available = btc - waiting;
-  if (spend === 0n || Number(spend) * BUY_MARGIN > Number(available)) return HOLD;
-  s.pending = { side: 'buy', amount: spend };
-  return `{"action":"buy","pct":${pct}}\n`;
+function answer(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
-/** Records a sell in the mirror (quantity from the ledger's own formula) and returns its wire line. */
-function sendSell(s: AssetState, asset: string, pct: number, close: bigint): string {
-  const held = qty.get(asset) ?? 0n;
-  const selling = s.pending?.side === 'sell' ? s.pending.amount : 0n;
-  const left = held - selling;
-  if (left <= 0n) return HOLD;
-  const want = (equity() * BigInt(pct)) / 100n;
-  const q = (want * QTY_PER_UNIT) / close;
-  if (q === 0n) return HOLD;
-  s.pending = { side: 'sell', amount: q >= left ? left : q };
-  return `{"action":"sell","pct":${pct}}\n`;
+function placeBuy(s, pct, holdings, stepIdx) {
+  const spend = (holdings * BigInt(pct)) / 100n;
+  if (spend <= 0n) return false;
+  // Send only when the spend fits the conservatively known cash with a 2% margin.
+  if (spend * 100n > freeCash() * 98n) return false;
+  s.waiting = { side: 'buy', amount: spend, step: stepIdx };
+  answer({ action: 'buy', pct });
+  return true;
 }
 
-/**
- * The decision for one candle line. First the pending order from the asset's previous line is settled against
- * this candle (applyPending), then the signals update with this close, then the guard decides:
- *   - first line of an asset: buy its initial allocation;
- *   - holding: trailing stop or a confirmed slow-EMA break trims once (20% of holdings) and exits on the
- *     next trigger; strong 48-step momentum with cash free adds 20% once;
- *   - flat: re-enter at 60% when price is above a rising 24-step EMA.
- * A line it cannot read is answered hold, so it stays in lockstep whatever comes.
- */
-function decide(line: string): string {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
-  try {
-    c = JSON.parse(line);
-  } catch {
-    return HOLD;
-  }
-  if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
-  if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
-  const openB = BigInt(open);
-  const closeB = BigInt(close);
-  if (openB <= 0n || closeB <= 0n) return HOLD;
-  const s = stateOf(asset);
-  applyPending(s, asset, t as number, openB);
-  s.lastT = t as number;
-  latest.set(asset, closeB);
-  const price = Number(closeB);
-  s.closes.push(price);
-  const kSlow = 2 / (SLOW + 1);
-  const kMid = 2 / (MID + 1);
-  s.emaSlow = s.closes.length === 1 ? price : price * kSlow + s.emaSlow * (1 - kSlow);
-  s.emaMid = s.closes.length === 1 ? price : price * kMid + s.emaMid * (1 - kMid);
-  s.emaMidHist.push(s.emaMid);
-  const k = s.closes.length - 1;
-  if (!s.seen) {
-    s.seen = true;
-    s.peak = price;
-    return sendBuy(s, INIT_PCT[asset] ?? 33);
-  }
-  const held = (qty.get(asset) ?? 0n) > 0n;
-  if (held) {
-    if (price > s.peak) s.peak = price;
-    if (price < s.emaSlow * (1 - EXIT_BAND)) s.below += 1;
-    else s.below = 0;
-    const deep = price < s.peak * (1 - TRAIL);
-    const broken = s.below >= CONFIRM;
-    if (deep || broken) {
-      if (s.stage === 0 && posPct(asset) > PARTIAL_MIN_POS) {
-        s.stage = 1;
-        return sendSell(s, asset, PARTIAL_PCT, closeB);
-      }
-      s.stage = 0;
-      s.below = 0;
+function placeSell(s, pct, holdings, close, stepIdx) {
+  const want = (holdings * BigInt(pct)) / 100n;
+  let q = (want * SCALE) / close;
+  if (q >= s.qty) q = s.qty;
+  if (q <= 0n) return false;
+  s.waiting = { side: 'sell', amount: q, step: stepIdx };
+  answer({ action: 'sell', pct });
+  return true;
+}
+
+function settleWaiting(s, open, stepIdx, px) {
+  const w = s.waiting;
+  if (!w) return;
+  s.waiting = null;
+  if (w.step !== stepIdx - 1) return; // no candle at the next step: order dies
+  if (w.side === 'buy') {
+    const q = (afterFee(w.amount) * SCALE) / open;
+    if (q > 0n) {
+      btcCash -= w.amount;
+      s.qty += q;
+      if (px > s.peakClose) s.peakClose = px;
+      s.breakRun = 0;
+      s.trimmed = false;
       s.added = false;
-      return sendSell(s, asset, 100, closeB);
     }
-    if (!s.added && k >= ADD_LB && posPct(asset) < ADD_MAX_POS) {
-      const mom = price / s.closes[k - ADD_LB] - 1;
-      if (mom > ADD_MOM && price > s.emaMid) {
-        s.added = true;
-        return sendBuy(s, ADD_PCT);
+  } else {
+    btcCash += afterFee(posValue(w.amount, open));
+    s.qty -= w.amount;
+    if (s.qty === 0n) {
+      s.peakClose = 0;
+      s.breakRun = 0;
+      s.trimmed = false;
+      s.added = false;
+    }
+  }
+}
+
+function decide(msg) {
+  const s = book[msg.asset];
+  if (!s) {
+    answer({ action: 'hold' });
+    return;
+  }
+  const open = BigInt(msg.open);
+  const close = BigInt(msg.close);
+  const px = Number(close);
+  const stepIdx = Math.round(Number(msg.t) / STEP_MS);
+
+  settleWaiting(s, open, stepIdx, px);
+  s.latest = close;
+  s.seen += 1;
+  s.closes.push(px);
+  if (s.seen === 1) {
+    s.emaFast = px;
+    s.emaSlow = px;
+  } else {
+    s.emaFast += (px - s.emaFast) * (2 / 25);
+    s.emaSlow += (px - s.emaSlow) * (2 / 65);
+  }
+  s.emaFastTrail.push(s.emaFast);
+
+  // Crash-gap detector: a drop of more than 8% inside 4 steps locks re-entry
+  // for 48 steps, so the bot cannot whipsaw back into a falling knife.
+  const n = s.closes.length;
+  if (n > 4 && px < s.closes[n - 5] * GAP_DROP) {
+    s.lockUntil = s.seen + GAP_LOCK;
+    marketLockUntil = stepIdx + GAP_LOCK;
+  }
+
+  const holdings = totalHoldings();
+
+  if (s.seen === 1) {
+    s.peakClose = px;
+    if (!placeBuy(s, WEIGHT[msg.asset], holdings, stepIdx)) answer({ action: 'hold' });
+    return;
+  }
+
+  if (s.qty > 0n) {
+    if (px > s.peakClose) s.peakClose = px;
+    if (px < s.emaSlow * BREAK_BAND) s.breakRun += 1;
+    else s.breakRun = 0;
+    const trailHit = s.peakClose > 0 && px <= s.peakClose * TRAIL_KEEP;
+    const breakHit = s.breakRun >= BREAK_STEPS;
+    if (trailHit || breakHit) {
+      const posPctOver = posValue(s.qty, close) * 100n > BigInt(TRIM_MIN_POS) * holdings;
+      if (!s.trimmed && posPctOver) {
+        if (placeSell(s, TRIM_PCT, holdings, close, stepIdx)) {
+          s.trimmed = true;
+          s.peakClose = px; // trailing reference re-arms from the trim price
+          s.breakRun = 0;
+        } else answer({ action: 'hold' });
+      } else if (!placeSell(s, 100, holdings, close, stepIdx)) {
+        answer({ action: 'hold' });
       }
+      return;
     }
-    return HOLD;
+    const momOk = n > 48 && px > s.closes[n - 49] * ADD_MOM;
+    const roomOk = posValue(s.qty, close) * 100n < BigInt(ADD_MAX_POS) * holdings;
+    if (!s.added && momOk && px > s.emaFast && roomOk) {
+      if (placeBuy(s, ADD_PCT, holdings, stepIdx)) s.added = true;
+      else answer({ action: 'hold' });
+      return;
+    }
+    answer({ action: 'hold' });
+    return;
   }
-  if (k >= 2 && price > s.emaMid && s.emaMid > s.emaMidHist[k - 2]) {
-    s.peak = price;
-    s.stage = 0;
-    s.below = 0;
-    s.added = false;
-    return sendBuy(s, REENTER_PCT);
+
+  // Flat: re-enter only above a rising EMA24 (rising over RISE_SPAN steps)
+  // and only once any crash lockout has expired.
+  const trail = s.emaFastTrail;
+  const rising =
+    trail.length > RISE_SPAN &&
+    s.emaFast > trail[trail.length - 1 - RISE_SPAN] &&
+    s.emaFast > trail[trail.length - 3];
+  if (px > s.emaFast && rising && s.seen > s.lockUntil && stepIdx > marketLockUntil) {
+    s.peakClose = px;
+    if (!placeBuy(s, REENTER_PCT, holdings, stepIdx)) answer({ action: 'hold' });
+    return;
   }
-  return HOLD;
+  answer({ action: 'hold' });
 }
 
-/**
- * Every line of stdin, split on "\n" alone and decoded as UTF-8: a "\r" stays inside its line (the replay
- * never sends one), an empty line is a line, and a last line with no newline is yielded too. Each is answered
- * before the next is read on.
- */
-async function* stdinLines(): AsyncGenerator<string> {
-  let rest: Buffer = Buffer.alloc(0);
-  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
-    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
-      yield rest.subarray(0, nl).toString('utf8');
-      rest = rest.subarray(nl + 1);
-    }
+const lines = openLedgerLines({ input: process.stdin, crlfDelay: Infinity });
+lines.on('line', (raw) => {
+  let msg = null;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    msg = null;
   }
-  if (rest.length > 0) yield rest.toString('utf8');
-}
-
-for await (const line of stdinLines()) {
-  // Wait for the pipe to take the answer before reading on: one line out per line in, in lockstep.
-  if (!process.stdout.write(decide(line))) await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
-}
+  if (msg && typeof msg.asset === 'string' && msg.open !== undefined && msg.close !== undefined) {
+    decide(msg);
+  } else {
+    answer({ action: 'hold' });
+  }
+});
